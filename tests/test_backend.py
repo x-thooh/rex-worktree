@@ -293,10 +293,22 @@ class TestGitFallback(GitRepoCase):
     def test_remove_fast(self):
         _rc, out, _e = self.new("g4", "git")
         path = Path(json.loads(out)["wt_path"])
-        rc, _out, err = self.remove(str(path), "git", "--fast", "--delete-branch")
+        rc, out2, err = self.remove(str(path), "git", "--fast", "--delete-branch")
         self.assertEqual(rc, 0, err)
+        self.assertTrue(json.loads(out2)["deleted_branch"])
         self.assertFalse(path.exists())
         self.assertNotIn("feat/g4", self.branches())
+
+    def test_remove_fast_force_deletes_unpushed_branch(self):
+        _rc, out, _e = self.new("g5", "git")
+        path = Path(json.loads(out)["wt_path"])
+        (path / "w.txt").write_text("w\n")
+        subprocess.run(["git", "-C", str(path), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(path), "commit", "-q", "-m", "x"], check=True)
+        rc, out2, err = self.remove(str(path), "git", "--fast", "--force", "--delete-branch")
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(json.loads(out2)["deleted_branch"])
+        self.assertNotIn("feat/g5", self.branches())
 
     def test_remove_refuses_main_repo(self):
         rc, _o, _e = self.remove(str(self.repo), "git")

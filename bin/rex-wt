@@ -71,6 +71,13 @@ def git(cwd: str, *args: str, check: bool = False) -> Tuple[int, str, str]:
     return p.returncode, p.stdout.strip(), p.stderr.strip()
 
 
+def branch_exists(main_repo: str, branch: str) -> bool:
+    if not branch:
+        return False
+    rc, _, _ = git(main_repo, "show-ref", "--verify", "--quiet", f"refs/heads/{branch}")
+    return rc == 0
+
+
 def resolve_repo_context(repo_dir: str) -> Tuple[str, str, str]:
     """Return (src_dir, main_repo, repo_name) or raise RuntimeError."""
     src = os.path.realpath(os.path.expanduser(repo_dir or os.getcwd()))
@@ -1049,9 +1056,11 @@ def cmd_remove(args: argparse.Namespace) -> None:
                     else:
                         die(err_rm or "git worktree remove failed")
                 if args.delete_branch and branch:
-                    rc_bd, _, _ = git(main_repo, "branch", "-D" if args.force else "-d", branch)
-                    deleted_branch = rc_bd == 0
+                    git(main_repo, "branch", "-D" if args.force else "-d", branch)
                 trash_path = ""
+            # WHY: check the ref instead of the command exit code — fast_remove_worktree
+            # deletes the branch itself, and `git branch -d` fails on unmerged branches.
+            deleted_branch = bool(args.delete_branch and branch) and not branch_exists(main_repo, branch)
         except RuntimeError as e:
             die(str(e))
 
