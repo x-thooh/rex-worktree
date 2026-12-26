@@ -316,6 +316,28 @@ class TestGitFallback(GitRepoCase):
         self.assertTrue((self.repo / ".git").exists())
 
 
+class TestSetupCmd(GitRepoCase):
+    def test_setup_cmd_output_does_not_break_json(self):
+        for backend in ("git", "wt"):
+            with self.subTest(backend=backend):
+                rc, out, err = self.new("sc-" + backend, backend, "--setup-cmd", "echo CHATTY; test -f .env")
+                self.assertEqual(rc, 0, err)
+                d = json.loads(out)
+                self.assertEqual(d["backend"], "wt" if backend == "wt" and load_module().find_wt_bin() else "git")
+                self.assertIn("CHATTY", err)
+
+    def test_setup_cmd_sees_user_tool_path_under_bare_path(self):
+        rc, out, err = run_cli(
+            ["new", "--repo", str(self.repo), "--worktree-root", str(self.wt_root),
+             "--branch-prefix", "feat/", "--no-rex", "--json", "--backend", "git",
+             "--setup-cmd", "command -v git >/dev/null && echo PATH_OK", "scp", "origin/main"],
+            env={"PATH": "/usr/bin:/bin"},
+        )
+        self.assertEqual(rc, 0, err)
+        json.loads(out)
+        self.assertIn("PATH_OK", err)
+
+
 class TestDefaultRepo(unittest.TestCase):
     def test_cli_default_repo_points_at_fork(self):
         mod = load_module()

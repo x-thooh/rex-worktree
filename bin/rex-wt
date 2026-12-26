@@ -270,6 +270,39 @@ def strip_ansi(text: str) -> str:
     return ANSI_RE.sub("", text or "").strip()
 
 
+def user_path(extra_dirs: Optional[List[str]] = None) -> str:
+    """PATH with the usual user tool dirs prepended.
+
+    WHY: Rex Server (and launchd) start with a bare PATH; wt hooks like
+    `wt step copy-ignored` and `mise trust` fail with "command not found" unless the
+    child shell can still reach /opt/homebrew/bin, ~/.local/bin and mise shims.
+    """
+    home = os.path.expanduser("~")
+    dirs = list(extra_dirs or [])
+    dirs += [
+        "/opt/homebrew/bin",
+        "/opt/homebrew/sbin",
+        "/usr/local/bin",
+        os.path.join(home, ".local", "bin"),
+        os.path.join(home, ".local", "share", "mise", "shims"),
+        os.path.join(home, ".cargo", "bin"),
+    ]
+    seen = set()
+    parts: List[str] = []
+    for d in [*dirs, *(os.environ.get("PATH", "") or "").split(os.pathsep)]:
+        d = d.strip()
+        if d and d not in seen:
+            seen.add(d)
+            parts.append(d)
+    return os.pathsep.join(parts)
+
+
+def user_env(extra_dirs: Optional[List[str]] = None) -> Dict[str, str]:
+    env = os.environ.copy()
+    env["PATH"] = user_path(extra_dirs)
+    return env
+
+
 def find_wt_bin() -> Optional[str]:
     """Locate the worktrunk `wt` binary, or None when it is not installed."""
     candidates = []
@@ -319,6 +352,7 @@ def run_wt(wt_bin: str, cwd: str, *argv: str, timeout: int = 180) -> Tuple[int, 
         capture_output=True,
         text=True,
         timeout=timeout,
+        env=user_env([os.path.dirname(wt_bin)] if wt_bin else None),
     )
     return p.returncode, p.stdout.strip(), strip_ansi(p.stderr)
 
@@ -944,7 +978,13 @@ def cmd_new(args: argparse.Namespace) -> None:
         copied = copy_untracked_files(main_repo, wt_path, patterns)
 
     if args.setup_cmd:
-        subprocess.run(args.setup_cmd, shell=True, cwd=wt_path, check=False)
+        # WHY: --json must stay parseable — hook chatter goes to stderr, not stdout.
+        setup = subprocess.run(
+            args.setup_cmd, shell=True, cwd=wt_path, check=False, env=user_env(),
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        )
+        if setup.stdout:
+            sys.stderr.write(setup.stdout)
 
     session_label = repo_name
     window_label = slug
