@@ -25,6 +25,7 @@ Running parallel coding agents in Git worktrees shouldn't require a separate TUI
 - **`.env` copy & setup hooks** — Automatically copies untracked `.env` / `.env.local` files from your main repo into every new worktree, with optional setup/startup commands.
 - **Cross-host remote servers** — Use `Ctrl-Cmd-N / W / P` from one Mac (or iPad/iPhone) to create, switch, and remove worktrees on another remote Mac or Linux Rex Server seamlessly (`rex.ui.pick` stays local with zero timeout while `rex-wt` runs on the session's host).
 - **Zero compile step** — Pure Rex Lua + standard-library Python 3 CLI (`rex-wt`), works on both macOS and Linux.
+- **Optional worktrunk (`wt`) backend** — When [`wt`](https://worktrunk.dev) is on `PATH`, `rex-wt new/remove` delegate to it (its config, hooks and layout apply); when it is missing, the same commands fall back to plain `git worktree` with no error. Force either side with `backend = "wt"` / `"git"` (or `--backend` / `REX_WORKTREE_BACKEND`); `rex-wt doctor` prints which backend is active.
 
 ## Install
 
@@ -59,6 +60,7 @@ require("rex-worktree").setup{
   setup_cmd = nil,               -- e.g. "pnpm install"
   open_command = nil,            -- e.g. { "claude" }
   lang = "auto",                 -- "auto" | "en" | "zh"
+  backend = "auto",              -- "auto" (wt if installed, else git worktree) | "wt" | "git"
 }
 ```
 

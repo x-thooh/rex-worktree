@@ -20,6 +20,7 @@
 --     setup_cmd = nil,               -- Optional shell command run in the new worktree
 --     open_command = nil,            -- Optional command table for new tab, e.g. { "claude" }
 --     lang = "auto",                 -- "auto" | "en" | "zh"
+--     backend = "auto",              -- "auto" (wt if installed, else git worktree) | "wt" | "git"
 --     log_file = "/tmp/rex-worktree.log",
 --   }
 
@@ -43,6 +44,9 @@ local defaults = {
   setup_cmd = nil,
   open_command = nil,
   lang = "auto",
+  -- WHY: "auto" delegates create/remove to worktrunk (`wt`) when it is on PATH and
+  -- silently falls back to plain `git worktree` when it is missing; "wt" fails loudly.
+  backend = "auto",
   log_file = "/tmp/rex-worktree.log",
 }
 
@@ -531,6 +535,10 @@ function M.setup(opts)
         table.insert(argv, "--setup-cmd")
         table.insert(argv, cfg.setup_cmd)
       end
+      if type(cfg.backend) == "string" and cfg.backend ~= "" and cfg.backend ~= "auto" then
+        table.insert(argv, "--backend")
+        table.insert(argv, cfg.backend)
+      end
       local name = params.name
       local base_ref = params.base
       if name and name ~= "" then
@@ -543,6 +551,10 @@ function M.setup(opts)
       timeout_sec = 90
     elseif op == "remove" then
       argv = { CLI, "remove", "--fast", "--json" }
+      if type(cfg.backend) == "string" and cfg.backend ~= "" and cfg.backend ~= "auto" then
+        table.insert(argv, "--backend")
+        table.insert(argv, cfg.backend)
+      end
       if params.force then table.insert(argv, "--force") end
       if params.delete_branch then table.insert(argv, "--delete-branch") end
       table.insert(argv, params.path or params.repo or HOME)
@@ -570,7 +582,7 @@ function M.setup(opts)
     end
     local rpc_args = { op = op }
     if type(params) == "table" then
-      for _, k in ipairs({ "repo", "path", "base", "name", "force", "delete_branch", "session_id", "window_id", "undoable" }) do
+      for _, k in ipairs({ "repo", "path", "base", "name", "force", "delete_branch", "session_id", "window_id", "undoable", "backend" }) do
         if params[k] ~= nil then rpc_args[k] = params[k] end
       end
     end
@@ -691,6 +703,7 @@ function M.setup(opts)
       session_id = "string?",
       window_id = "string?",
       undoable = "boolean?",
+      backend = "string?",
     },
     run = function(_ctx, args)
       if type(args) ~= "table" or type(args.op) ~= "string" then

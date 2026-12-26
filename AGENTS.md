@@ -12,7 +12,8 @@ rex-wt new [NAME] [BASE] [--auto] [--copy .env] # create worktree & open a Rex T
 rex-wt inspect [--repo DIR] [--json]            # check main-repo guard, dirty files, and unpushed commits
 rex-wt remove [PATH] [--fast] [--delete-branch] # safely remove a linked worktree (never deletes main repo)
 rex-wt prune [--repo DIR] [--dry-run] [--json]  # prune stale git metadata and leftover .deleting-* trash
-rex-wt doctor [--json]                          # verify git, rex, rex-wt, and Lua plugin setup
+rex-wt doctor [--json]                          # verify git, rex, rex-wt, Lua plugin setup, and the active worktree backend
+rex-wt new NAME BASE --backend auto|wt|git      # also accepted by `remove`; env REX_WORKTREE_BACKEND, REX_WORKTREE_WT_BIN="" disables wt
 rex-wt update [--check] [--force]               # update rex-worktree from GitHub
 ```
 

@@ -9,6 +9,8 @@ Supports:
   - Bulletproof main-repo protection + dirty/unpushed safety checks
   - Sub-millisecond atomic move + background rm -rf for massive repos (node_modules, etc.)
   - Stale worktree & background trash pruning
+  - Optional `wt` (worktrunk) backend: create/remove delegate to `wt` when it is on PATH,
+    and degrade to plain `git worktree` when it is not
 """
 from __future__ import annotations
 
@@ -28,7 +30,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-VERSION = "0.1.6"
+VERSION = "0.1.7"
 DEFAULT_REPO = "wuyuxiangX/rex-worktree"
 
 ADJECTIVES = [
@@ -250,6 +252,118 @@ def copy_untracked_files(main_repo: str, wt_path: str, patterns: List[str]) -> L
             shutil.copy2(real_src, dst)
             copied.append(rel)
     return copied
+
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]")
+BACKEND_ENV = "REX_WORKTREE_BACKEND"
+WT_BIN_ENV = "REX_WORKTREE_WT_BIN"
+
+
+def strip_ansi(text: str) -> str:
+    return ANSI_RE.sub("", text or "").strip()
+
+
+def find_wt_bin() -> Optional[str]:
+    """Locate the worktrunk `wt` binary, or None when it is not installed."""
+    candidates = []
+    if WT_BIN_ENV in os.environ:
+        # Explicit override: a non-empty path is used as-is; an empty value disables wt (forces git fallback).
+        override = os.environ.get(WT_BIN_ENV, "").strip()
+        if not override:
+            return None
+        candidates.append(override)
+    found = shutil.which("wt")
+    if found:
+        candidates.append(found)
+    candidates += [
+        "/opt/homebrew/bin/wt",
+        "/usr/local/bin/wt",
+        os.path.expanduser("~/.local/bin/wt"),
+        os.path.expanduser("~/.cargo/bin/wt"),
+    ]
+    for c in candidates:
+        if c and os.path.isfile(c) and os.access(c, os.X_OK):
+            return c
+    return None
+
+
+def resolve_backend(requested: Optional[str]) -> Tuple[str, Optional[str]]:
+    """Return (backend, wt_bin): ("wt", path) when worktrunk is usable, else ("git", None).
+
+    Mode comes from --backend, then $REX_WORKTREE_BACKEND, then "auto".
+    "auto" picks wt whenever the binary exists and silently degrades to git worktree.
+    """
+    mode = (requested or os.environ.get(BACKEND_ENV) or "auto").strip().lower()
+    if mode in ("git", "worktree", "native"):
+        return "git", None
+    wt_bin = find_wt_bin()
+    if mode == "wt":
+        if not wt_bin:
+            die("backend 'wt' requested, but the `wt` (worktrunk) binary was not found in PATH")
+        return "wt", wt_bin
+    if mode != "auto":
+        die(f"Unknown backend {mode!r}: expected auto, wt or git")
+    return ("wt", wt_bin) if wt_bin else ("git", None)
+
+
+def run_wt(wt_bin: str, cwd: str, *argv: str, timeout: int = 180) -> Tuple[int, str, str]:
+    p = subprocess.run(
+        [wt_bin, "-C", cwd, *argv],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    return p.returncode, p.stdout.strip(), strip_ansi(p.stderr)
+
+
+def parse_wt_json(stdout: str) -> Any:
+    """Parse the JSON payload wt prints on stdout, tolerating extra human lines."""
+    text = (stdout or "").strip()
+    if not text:
+        return None
+    try:
+        return json.loads(text)
+    except ValueError:
+        pass
+    for i, ch in enumerate(text):
+        if ch in "{[":
+            try:
+                return json.loads(text[i:])
+            except ValueError:
+                return None
+    return None
+
+
+def stop_worktree_processes(wt_root: str, wait_secs: float = 2.0) -> List[Dict[str, Any]]:
+    """SIGTERM processes rooted in wt_root, wait up to wait_secs, then SIGKILL survivors."""
+    stopped = signal_worktree_processes(find_worktree_processes(wt_root))
+    if not stopped:
+        return stopped
+    deadline = time.monotonic() + wait_secs
+    alive = list(stopped)
+    while alive and time.monotonic() < deadline:
+        time.sleep(0.15)
+        still = []
+        for t in alive:
+            try:
+                os.kill(int(t["pid"]), 0)
+                still.append(t)
+            except OSError:
+                pass
+        alive = still
+    for t in alive:
+        try:
+            cur_comm = subprocess.check_output(
+                ["ps", "-o", "comm=", "-p", str(t["pid"])],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=1,
+            ).strip()
+            if not t["comm"] or cur_comm == t["comm"]:
+                os.kill(int(t["pid"]), signal.SIGKILL)
+        except Exception:
+            pass
+    return stopped
 
 
 def find_rex_bin() -> Optional[str]:
@@ -788,15 +902,32 @@ def cmd_new(args: argparse.Namespace) -> None:
     if os.path.exists(wt_path):
         die(f"Worktree directory already exists: {wt_path}")
 
+    backend, wt_bin = resolve_backend(getattr(args, "backend", None))
     os.makedirs(wt_parent, exist_ok=True)
     rc_ref, _, _ = git(main_repo, "show-ref", "--verify", "--quiet", f"refs/heads/{branch}")
-    try:
+    if backend == "wt":
+        # WHY: delegate to worktrunk so its config, hooks and layout stay authoritative;
+        # --path keeps rex-worktree's own worktree_root/<repo>/<slug> placement.
         if rc_ref == 0:
-            git(main_repo, "worktree", "add", wt_path, branch, check=True)
+            wt_argv = ["switch", "--no-cd", "-y", "--path", wt_path, "--format", "json", branch]
         else:
-            git(main_repo, "worktree", "add", "--no-track", "-b", branch, wt_path, base_commit, check=True)
-    except RuntimeError as e:
-        die(str(e))
+            wt_argv = [
+                "switch", "--create", "--base", base_commit, "--path", wt_path,
+                "--no-cd", "-y", "--format", "json", branch,
+            ]
+        rc_w, out_w, err_w = run_wt(wt_bin, main_repo, *wt_argv)
+        wt_data = parse_wt_json(out_w)
+        if rc_w != 0 or not isinstance(wt_data, dict) or not wt_data.get("path"):
+            die(err_w or strip_ansi(out_w) or f"wt switch failed (exit {rc_w})")
+        wt_path = os.path.realpath(wt_data["path"])
+    else:
+        try:
+            if rc_ref == 0:
+                git(main_repo, "worktree", "add", wt_path, branch, check=True)
+            else:
+                git(main_repo, "worktree", "add", "--no-track", "-b", branch, wt_path, base_commit, check=True)
+        except RuntimeError as e:
+            die(str(e))
 
     copied: List[str] = []
     if args.copy:
@@ -823,6 +954,7 @@ def cmd_new(args: argparse.Namespace) -> None:
         "branch": branch,
         "base_ref": base_ref,
         "slug": slug,
+        "backend": backend,
         "copied": copied,
         "session_label": session_label,
         "window_label": window_label,
@@ -874,59 +1006,61 @@ def cmd_remove(args: argparse.Namespace) -> None:
         print(json.dumps(out, ensure_ascii=False) if args.json else f"[dry-run] would remove {wt_root} (stop {len(would_stop)} process(es))")
         return
 
+    backend, wt_bin = resolve_backend(getattr(args, "backend", None))
     stopped: List[Dict[str, Any]] = []
-    try:
-        if args.fast:
-            trash_path, stopped = fast_remove_worktree(
-                wt_root, main_repo, branch, args.delete_branch, args.force, stop_procs=stop_procs
-            )
-        else:
-            if stop_procs:
-                stopped = signal_worktree_processes(find_worktree_processes(wt_root))
-                if stopped:
-                    deadline = time.monotonic() + 2.0
-                    alive = list(stopped)
-                    while alive and time.monotonic() < deadline:
-                        time.sleep(0.15)
-                        still = []
-                        for t in alive:
-                            try:
-                                os.kill(int(t["pid"]), 0)
-                                still.append(t)
-                            except OSError:
-                                pass
-                        alive = still
-                    for t in alive:
-                        try:
-                            cur_comm = subprocess.check_output(
-                                ["ps", "-o", "comm=", "-p", str(t["pid"])],
-                                text=True,
-                                stderr=subprocess.DEVNULL,
-                                timeout=1,
-                            ).strip()
-                            if not t["comm"] or cur_comm == t["comm"]:
-                                os.kill(int(t["pid"]), signal.SIGKILL)
-                        except Exception:
-                            pass
-            rm_args = ["worktree", "remove"] + (["--force"] if args.force else []) + ["--", wt_root]
-            rc_rm, _, err_rm = git(main_repo, *rm_args)
-            if rc_rm != 0:
-                if args.force:
-                    shutil.rmtree(wt_root, ignore_errors=True)
-                    git(main_repo, "worktree", "prune")
-                else:
-                    die(err_rm or "git worktree remove failed")
-            if args.delete_branch and branch:
-                git(main_repo, "branch", "-D" if args.force else "-d", branch)
-            trash_path = ""
-    except RuntimeError as e:
-        die(str(e))
+    deleted_branch = False
+    if backend == "wt":
+        if stop_procs:
+            stopped = stop_worktree_processes(wt_root)
+        # WHY: wt removes in the background unless --foreground; --fast keeps that async
+        # behaviour, the blocking path asks wt to finish before returning.
+        wt_argv = ["remove", wt_root, "-y", "--format", "json"]
+        if not args.fast:
+            wt_argv.append("--foreground")
+        if args.force:
+            wt_argv.append("-f")
+        if not args.delete_branch:
+            wt_argv.append("--no-delete-branch")
+        elif args.force:
+            wt_argv.append("-D")
+        rc_w, out_w, err_w = run_wt(wt_bin, main_repo, *wt_argv)
+        wt_data = parse_wt_json(out_w)
+        if rc_w != 0:
+            die(err_w or strip_ansi(out_w) or f"wt remove failed (exit {rc_w})")
+        entries = wt_data if isinstance(wt_data, list) else []
+        outcome = entries[0].get("branch_outcome", "") if entries and isinstance(entries[0], dict) else ""
+        deleted_branch = outcome == "deleted"
+        trash_path = ""
+    else:
+        try:
+            if args.fast:
+                trash_path, stopped = fast_remove_worktree(
+                    wt_root, main_repo, branch, args.delete_branch, args.force, stop_procs=stop_procs
+                )
+            else:
+                if stop_procs:
+                    stopped = stop_worktree_processes(wt_root)
+                rm_args = ["worktree", "remove"] + (["--force"] if args.force else []) + ["--", wt_root]
+                rc_rm, _, err_rm = git(main_repo, *rm_args)
+                if rc_rm != 0:
+                    if args.force:
+                        shutil.rmtree(wt_root, ignore_errors=True)
+                        git(main_repo, "worktree", "prune")
+                    else:
+                        die(err_rm or "git worktree remove failed")
+                if args.delete_branch and branch:
+                    rc_bd, _, _ = git(main_repo, "branch", "-D" if args.force else "-d", branch)
+                    deleted_branch = rc_bd == 0
+                trash_path = ""
+        except RuntimeError as e:
+            die(str(e))
 
     out = {
         "removed": wt_root,
         "main_repo": main_repo,
         "branch": branch,
-        "deleted_branch": bool(args.delete_branch and branch),
+        "backend": backend,
+        "deleted_branch": deleted_branch,
         "trash": trash_path,
         "stopped_pids": [t["pid"] for t in stopped],
     }
@@ -1129,6 +1263,17 @@ def cmd_doctor(args: argparse.Namespace) -> None:
     wt_root = expand_worktree_root(None)
     record(True, "worktree_root", shorten_home(wt_root))
 
+    wt_bin = find_wt_bin()
+    if wt_bin:
+        try:
+            wv = subprocess.check_output([wt_bin, "--version"], text=True, stderr=subprocess.DEVNULL, timeout=5).strip()
+        except Exception:
+            wv = "wt --version failed"
+        backend, _ = resolve_backend(None)
+        record(True, "backend", f"{backend} ({wv} @ {shorten_home(wt_bin)})")
+    else:
+        record(True, "backend", "git worktree (wt not found — using built-in fallback)")
+
     if args.json:
         print(json.dumps({"ok": failed == 0, "checks": checks}, ensure_ascii=False))
     sys.exit(failed)
@@ -1162,6 +1307,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_new.add_argument("--copy", action="append", default=[], help="Comma-separated or repeatable untracked file globs to copy (e.g. .env,.env.local)")
     p_new.add_argument("--setup-cmd", default="", help="Optional shell command to run inside the new worktree")
     p_new.add_argument("--no-rex", action="store_true", help="Create worktree only without calling Rex")
+    p_new.add_argument("--backend", choices=["auto", "wt", "git"], default=None, help="Worktree backend: auto (wt if installed) | wt | git")
     p_new.add_argument("--json", action="store_true", help="Output JSON")
     p_new.add_argument("positional", nargs="*", help="[NAME] [BASE_REF] (or [BASE_REF] with --auto)")
     p_new.set_defaults(func=cmd_new)
@@ -1174,6 +1320,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rm.add_argument("--delete-branch", action="store_true", help="Also delete the worktree's local branch")
     p_rm.add_argument("--keep-processes", action="store_true", help="Do not stop background services/processes running inside this worktree")
     p_rm.add_argument("-n", "--dry-run", action="store_true", help="Preview without deleting")
+    p_rm.add_argument("--backend", choices=["auto", "wt", "git"], default=None, help="Worktree backend: auto (wt if installed) | wt | git")
     p_rm.add_argument("--json", action="store_true", help="Output JSON")
     p_rm.set_defaults(func=cmd_remove)
 
