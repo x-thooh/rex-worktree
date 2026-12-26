@@ -119,6 +119,9 @@ local function make_strings(is_zh)
       remote_err = function(host)
         return string.format("调用远端主机「%s」失败", tostring(host))
       end,
+      remote_path_refused = function(p)
+        return string.format("拒绝通过远端调用删除 worktree_root 之外的路径：%s", tostring(p))
+      end,
     }
   end
   return {
@@ -180,6 +183,9 @@ local function make_strings(is_zh)
     remote_missing_hint = "Run `rex-wt update` (or the 1-line installer) on that remote host first.",
     remote_err = function(host)
       return string.format("Remote rex-worktree call failed on %q", tostring(host))
+    end,
+    remote_path_refused = function(p)
+      return string.format("Refusing a remote remove outside worktree_root: %s", tostring(p))
     end,
   }
 end
@@ -506,6 +512,34 @@ function M.setup(opts)
     return decoded, nil
   end
 
+  -- WHY: caller-supplied values win over the host's setup{} so that a remote create from this
+  -- client behaves like this client is configured (copy_files / setup_cmd used to be read only
+  -- from the host cfg and silently dropped). worktree_root, branch_prefix and open_command stay
+  -- host-local: they name paths and commands that only exist on that host.
+  local function effective_copy_csv(params)
+    if type(params.copy_files) == "string" and params.copy_files ~= "" then return params.copy_files end
+    if type(cfg.copy_files) == "table" and #cfg.copy_files > 0 then return table.concat(cfg.copy_files, ",") end
+    return nil
+  end
+
+  local function effective_setup_cmd(params)
+    if type(params.setup_cmd) == "string" and params.setup_cmd ~= "" then return params.setup_cmd end
+    if type(cfg.setup_cmd) == "string" and cfg.setup_cmd ~= "" then return cfg.setup_cmd end
+    return nil
+  end
+
+  -- True only when p sits inside this host's configured worktree_root (used to bound remote removes).
+  local function is_under_worktree_root(p)
+    if type(p) ~= "string" or p == "" then return false end
+    local root = cfg.worktree_root or ""
+    if root == "" then return false end
+    if root:sub(1, 1) == "~" then root = HOME .. root:sub(2, #root) end
+    while #root > 1 and root:sub(-1) == "/" do root = root:sub(1, -2) end
+    local norm = p:gsub("/+", "/")
+    while #norm > 1 and norm:sub(-1) == "/" do norm = norm:sub(1, -2) end
+    return norm == root or norm:sub(1, #root + 1) == (root .. "/")
+  end
+
   local function exec_local_op(op, params)
     params = params or {}
     local argv
@@ -527,13 +561,15 @@ function M.setup(opts)
         "--no-rex",
         "--json",
       }
-      if type(cfg.copy_files) == "table" and #cfg.copy_files > 0 then
+      local copy_csv = effective_copy_csv(params)
+      if copy_csv then
         table.insert(argv, "--copy")
-        table.insert(argv, table.concat(cfg.copy_files, ","))
+        table.insert(argv, copy_csv)
       end
-      if type(cfg.setup_cmd) == "string" and cfg.setup_cmd ~= "" then
+      local setup_cmd = effective_setup_cmd(params)
+      if setup_cmd then
         table.insert(argv, "--setup-cmd")
-        table.insert(argv, cfg.setup_cmd)
+        table.insert(argv, setup_cmd)
       end
       if type(cfg.backend) == "string" and cfg.backend ~= "" and cfg.backend ~= "auto" then
         table.insert(argv, "--backend")
@@ -585,6 +621,12 @@ function M.setup(opts)
       for _, k in ipairs({ "repo", "path", "base", "name", "force", "delete_branch", "session_id", "window_id", "undoable", "backend" }) do
         if params[k] ~= nil then rpc_args[k] = params[k] end
       end
+    end
+    if op == "new" then
+      local copy_csv = effective_copy_csv(params or {})
+      if copy_csv then rpc_args.copy_files = copy_csv end
+      local setup_cmd = effective_setup_cmd(params or {})
+      if setup_cmd then rpc_args.setup_cmd = setup_cmd end
     end
     local resp, err = srv.call("client.action", {
       action = "worktree_exec",
@@ -704,10 +746,21 @@ function M.setup(opts)
       window_id = "string?",
       undoable = "boolean?",
       backend = "string?",
+      copy_files = "string?",
+      setup_cmd = "string?",
     },
     run = function(_ctx, args)
       if type(args) ~= "table" or type(args.op) ~= "string" then
         return { ok = false, error = "missing op" }
+      end
+      -- WHY: worktree_exec is an action any connected client can invoke. Bound remote removals
+      -- to this host's configured worktree_root so a stray or unauthorized call cannot delete
+      -- an arbitrary linked worktree on this machine.
+      if args.op == "remove" then
+        local target = args.path or args.repo
+        if not is_under_worktree_root(target) then
+          return { ok = false, error = S.remote_path_refused(tostring(target or "")) }
+        end
       end
       if args.op == "close_window" then
         local ok, cerr = close_window_local(args.session_id, args.window_id, args.undoable == true)

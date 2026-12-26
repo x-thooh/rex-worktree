@@ -164,6 +164,11 @@ class TestWtBackend(GitRepoCase):
         self.assertEqual(rc, 0, err)
         d = json.loads(out)
         self.assertEqual(self.git("symbolic-ref", "--short", "HEAD", cwd=d["wt_path"]), "feat/old")
+        # The requested base is ignored for an existing branch — JSON must say so instead of
+        # echoing `origin/main` while the checkout sits on feat/old.
+        self.assertEqual(d["base_ref"], "feat/old")
+        self.assertEqual(d["base_ref_requested"], "origin/main")
+        self.assertIn("already exists", err)
 
     def test_new_duplicate_path_fails(self):
         rc, out, err = self.new("dup", "wt")
@@ -336,6 +341,85 @@ class TestSetupCmd(GitRepoCase):
         self.assertEqual(rc, 0, err)
         json.loads(out)
         self.assertIn("PATH_OK", err)
+
+
+class TestWorktreeGuard(GitRepoCase):
+    """A submodule's `.git` is a file too — it must never be treated as a removable worktree."""
+
+    def setUp(self):
+        super().setUp()
+        self.git("init", "-q", "-b", "main", "sub")
+        sub = self.repo / "sub"
+        subprocess.run(["git", "-C", str(sub), "config", "user.email", "t@example.com"], check=True)
+        subprocess.run(["git", "-C", str(sub), "config", "user.name", "t"], check=True)
+        (sub / "s.txt").write_text("s\n")
+        subprocess.run(["git", "-C", str(sub), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(sub), "commit", "-qm", "sub"], check=True)
+        self.git("-c", "protocol.file.allow=always", "submodule", "add", "-q", str(sub), "mod")
+        self.sub_dir = self.repo / "mod"
+
+    def test_inspect_refuses_submodule(self):
+        self.assertTrue((self.sub_dir / ".git").is_file())
+        rc, out, _e = run_cli(["inspect", "--repo", str(self.sub_dir), "--json"])
+        d = json.loads(out)
+        self.assertFalse(d["ok"])
+        self.assertIn("submodule", d["error"].lower())
+
+    def test_remove_refuses_submodule(self):
+        for backend in ("git", "wt"):
+            with self.subTest(backend=backend):
+                rc, _o, err = self.remove(str(self.sub_dir), backend, "--fast", "--force")
+                self.assertNotEqual(rc, 0)
+                self.assertIn("submodule", err.lower())
+                self.assertTrue(self.sub_dir.is_dir())
+                self.assertTrue((self.repo / ".git" / "modules" / "mod").is_dir())
+
+    def test_linked_worktree_still_allowed(self):
+        rc, out, err = self.new("ok1", "git")
+        self.assertEqual(rc, 0, err)
+        rc2, out2, err2 = run_cli(["inspect", "--repo", json.loads(out)["wt_path"], "--json"])
+        self.assertEqual(rc2, 0, err2)
+        self.assertTrue(json.loads(out2)["ok"])
+
+    def test_guard_rejects_foreign_worktree_of_other_repo(self):
+        mod = load_module()
+        other = self.tmp / "other"
+        other.mkdir()
+        self.git("init", "-q", "-b", "main", cwd=other)
+        subprocess.run(["git", "-C", str(other), "config", "user.email", "t@example.com"], check=True)
+        subprocess.run(["git", "-C", str(other), "config", "user.name", "t"], check=True)
+        subprocess.run(["git", "-C", str(other), "commit", "-q", "--allow-empty", "-m", "x"], check=True)
+        foreign_wt = self.tmp / "foreign-wt"
+        subprocess.run(
+            ["git", "-C", str(other), "worktree", "add", "-q", "-b", "f1", str(foreign_wt)], check=True
+        )
+        self.assertIsNotNone(mod.worktree_guard(str(foreign_wt), str(self.repo)))
+        self.assertIsNone(mod.worktree_guard(str(foreign_wt), str(other)))
+
+
+class TestUpdaterPinsRef(unittest.TestCase):
+    def test_installer_honours_ref(self):
+        text = (REPO_ROOT / "install.sh").read_text()
+        self.assertIn("REX_WORKTREE_REF", text)
+        self.assertIn('--branch "$ref"', text)
+
+    def test_update_refuses_without_latest_version(self):
+        mod = load_module()
+        import argparse
+        args = argparse.Namespace(check=False, force=False)
+        old_env = os.environ.get("REX_WORKTREE_REPO")
+        old_fetch = getattr(mod, "fetch_remote_version")
+        setattr(mod, "fetch_remote_version", lambda _repo: "")
+        try:
+            with self.assertRaises(SystemExit) as cm:
+                mod.cmd_update(args)
+            self.assertNotEqual(cm.exception.code, 0)
+        finally:
+            setattr(mod, "fetch_remote_version", old_fetch)
+            if old_env is None:
+                os.environ.pop("REX_WORKTREE_REPO", None)
+            else:
+                os.environ["REX_WORKTREE_REPO"] = old_env
 
 
 class TestDefaultRepo(unittest.TestCase):

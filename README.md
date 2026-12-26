@@ -20,10 +20,10 @@ Running parallel coding agents in Git worktrees shouldn't require a separate TUI
 
 - **1 Repo = 1 Session, 1 Worktree = 1 Tab** — Press `Ctrl-Cmd-N` inside any repo (even while Claude, Codex, Gemini, or agy is running), pick a base branch, and get a fresh worktree tab under that project's Rex Session immediately.
 - **Zero-friction naming** — Press Enter and get a unique two-word codename (`amber-fox`, `teal-river`, …) automatically, or pass an explicit name/branch from CLI.
-- **Sub-millisecond safe removal & service cleanup** — `Ctrl-Cmd-W` refuses to ever delete the main repository, surfaces dirty/unpushed counts first (putting Cancel on top when risky), automatically stops dev servers and child processes running inside the worktree (`SIGTERM` + safe `SIGKILL` fallback), and atomically moves large worktrees (`node_modules`, 17k+ files) aside in `<1ms` before removing them asynchronously in the background.
+- **Sub-millisecond safe removal & service cleanup** — `Ctrl-Cmd-W` refuses to ever delete the main repository, a submodule, `/` or `$HOME`, surfaces dirty/unpushed counts first (putting Cancel on top when risky), automatically stops dev servers and child processes running inside the worktree (`SIGTERM` + safe `SIGKILL` fallback), and — with the built-in `git` backend — atomically moves large worktrees (`node_modules`, 17k+ files) aside in `<1ms` before removing them asynchronously in the background. (With the `wt` backend the removal mode is `wt`'s own, so `--fast` does not carry that `<1ms` guarantee.)
 - **Switch, inspect & prune from one picker** — `Ctrl-Cmd-P` lists every worktree of the current repo with live `open tab` / `disk only` / `dirty` / `unpushed` badges, jumps to existing tabs without duplicates, and cleans stale entries.
 - **`.env` copy & setup hooks** — Automatically copies untracked `.env` / `.env.local` files from your main repo into every new worktree, with optional setup/startup commands.
-- **Cross-host remote servers** — Use `Ctrl-Cmd-N / W / P` from one Mac (or iPad/iPhone) to create, switch, and remove worktrees on another remote Mac or Linux Rex Server seamlessly (`rex.ui.pick` stays local with zero timeout while `rex-wt` runs on the session's host).
+- **Cross-host remote servers** — Use `Ctrl-Cmd-N / W / P` from one Mac (or iPad/iPhone) to create, switch, and remove worktrees on another remote Mac or Linux Rex Server seamlessly (`rex.ui.pick` stays local with zero timeout while `rex-wt` runs on the session's host). `copy_files` and `setup_cmd` are sent from the calling client, so a remote create still copies `.env` and runs your setup command; `worktree_root`, `branch_prefix` and `open_command` come from the remote host's own `setup{}` because they name paths and commands that only exist there. Remote removals are refused for paths outside the host's `worktree_root`.
 - **Zero compile step** — Pure Rex Lua + standard-library Python 3 CLI (`rex-wt`), works on both macOS and Linux.
 - **Optional worktrunk (`wt`) backend** — When [`wt`](https://worktrunk.dev) is on `PATH`, `rex-wt new/remove` delegate to it (its config, hooks and layout apply); when it is missing, the same commands fall back to plain `git worktree` with no error. Force either side with `backend = "wt"` / `"git"` (or `--backend` / `REX_WORKTREE_BACKEND`); `rex-wt doctor` prints which backend is active.
 
@@ -71,10 +71,11 @@ rex-wt new --auto origin/main          # auto-named worktree + Rex Tab
 rex-wt new fix-nav origin/release      # feat/fix-nav + Rex Tab
 rex-wt list                            # list all worktrees with git status
 rex-wt inspect                         # check main-repo guard, dirty & unpushed counts
-rex-wt remove --fast --delete-branch   # sub-ms move + background delete
+rex-wt remove --fast --delete-branch   # sub-ms move + background delete (git backend)
 rex-wt prune                           # git worktree prune + clean .deleting-* trash
 rex-wt doctor                          # verify setup
 rex-wt update                          # update to the latest version (--check to inspect)
+REX_WORKTREE_REF=v0.1.9 ./install.sh   # pin the installer to a tag/ref
 ```
 
 ## Rex Plugin Suite

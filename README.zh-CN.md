@@ -20,11 +20,11 @@
 
 - **1 项目 = 1 Session，1 Worktree = 1 Tab** — 在任意项目目录或正在跑 Claude / Codex / Gemini / agy 的终端里按 `Ctrl+Cmd+N`，选完基线分支回车即建，自动归口到同名项目 Session 下新开 Tab 并切过去。
 - **回车即建，零起名摩擦** — 默认自动生成不重名随机双词代号（如 `amber-fox`、`teal-river`），不打断心流；CLI 也支持显式指定需求名或完整分支名。
-- **大仓库 `<1ms` 安全秒删 + 自动停服务** — `Ctrl+Cmd+W` 双重防呆**绝不删主仓库**；有未提交或未推送改动时自动把「取消」置顶；删除时自动优雅停止该 Worktree 目录下的开发服务与派生子进程（先 `SIGTERM` 留 2 秒优雅退出，残留再安全 `SIGKILL`），并 `<1ms` 原子 `rename` 移出 + `prune` + 立刻关 Tab，再后台异步 `rm -rf`，绝不卡死超时也不留僵尸端口。
+- **大仓库 `<1ms` 安全秒删 + 自动停服务** — `Ctrl+Cmd+W` 双重防呆**绝不删主仓库**（也拒绝删除 submodule、`/` 与 `$HOME`）；有未提交或未推送改动时自动把「取消」置顶；删除时自动优雅停止该 Worktree 目录下的开发服务与派生子进程（先 `SIGTERM` 留 2 秒优雅退出，残留再安全 `SIGKILL`），并在**原生 git 后端**下 `<1ms` 原子 `rename` 移出 + `prune` + 立刻关 Tab，再后台异步 `rm -rf`，绝不卡死超时也不留僵尸端口（`wt` 后端的删除方式以 `wt remove` 为准，`--fast` 不携带 `<1ms` 承诺）。
 - **单面板切换 / 巡检 / 清理** — `Ctrl+Cmd+P` 一键查看当前项目所有 Worktree（实时标出「已开 Tab / 仅磁盘 / 未提交 / 未推送」），回车直跳已有 Tab 不重复开页，顺手一键 `prune` 过期目录。
 - **可选 worktrunk（`wt`）后端** — `PATH` 上有 [`wt`](https://worktrunk.dev) 时，`rex-wt new/remove` 委托给它执行（沿用其配置、钩子与布局）；没有 `wt` 时同样的命令自动退化为原生 `git worktree`，不报错。可用 `backend = "wt"` / `"git"`（或 `--backend` / `REX_WORKTREE_BACKEND`）强制指定；`rex-wt doctor` 会显示当前后端。
 - **自动带 `.env` 与初始化钩子** — 新建 Worktree 时自动从主仓库复制 `.env` / `.env.local` 等未追踪配置，支持可选的初始化脚本与启动命令。
-- **跨机远程宿主机无缝操作** — 在一台 Mac（或 iPad/iPhone）上远程连接另一台 Mac / Linux Rex Server 时，直接按 `Ctrl+Cmd+N / W / P` 即可在目标宿主机上新建、切换、删除 Worktree（交互面板留在当前端无超时，底层 `rex-wt` 自动代理到目标宿主机执行）。
+- **跨机远程宿主机无缝操作** — 在一台 Mac（或 iPad/iPhone）上远程连接另一台 Mac / Linux Rex Server 时，直接按 `Ctrl+Cmd+N / W / P` 即可在目标宿主机上新建、切换、删除 Worktree（交互面板留在当前端无超时，底层 `rex-wt` 自动代理到目标宿主机执行）。`copy_files` 与 `setup_cmd` 由发起端传给远端，远程新建同样会拷 `.env` 并执行初始化命令；`worktree_root`、`branch_prefix`、`open_command` 取远端宿主机自己的 `setup{}`（它们指向只在远端存在的路径与命令）。远端删除只允许发生在宿主机的 `worktree_root` 之内。
 - **零编译、跨平台** — 纯 Rex Lua + Python 3 标准库 CLI（`rex-wt`），macOS 与 Linux 开箱即用。
 
 ## 一键安装
@@ -71,10 +71,11 @@ rex-wt new --auto origin/main          # 自动代号建 Worktree + 开 Rex Tab
 rex-wt new fix-nav origin/release      # 建 feat/fix-nav + 开 Rex Tab
 rex-wt list                            # 列出当前仓库全部 Worktree 与状态
 rex-wt inspect                         # 检查主仓防呆、未提交与未推送数
-rex-wt remove --fast --delete-branch   # <1ms 原子移出 + 后台删除 + 删本地分支
+rex-wt remove --fast --delete-branch   # <1ms 原子移出 + 后台删除 + 删本地分支（git 后端）
 rex-wt prune                           # 清理失效 worktree 与残留 .deleting-*
 rex-wt doctor                          # 环境自检
 rex-wt update                          # 一键更新到最新版本（加 --check 仅检查）
+REX_WORKTREE_REF=v0.1.9 ./install.sh   # 把安装脚本钉在指定 tag / ref 上
 ```
 
 ## Rex 插件三件套

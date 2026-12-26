@@ -2,6 +2,9 @@
 set -eu
 
 repo="${REX_WORKTREE_REPO:-x-thooh/rex-worktree}"
+# WHY: pin the checkout to a tag/ref when asked (rex-wt update sets it from the release it
+# actually downloaded); empty means "main HEAD as the remote points at it".
+ref="${REX_WORKTREE_REF:-}"
 src_dir="${REX_WORKTREE_SRC:-$HOME/.local/share/rex-worktree}"
 config_file="${REX_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/rex/init.lua}"
 config="$(dirname "$config_file")"
@@ -33,16 +36,29 @@ fi
 
 if [ -z "$here" ]; then
   if [ -d "$src_dir/.git" ]; then
-    echo "updating source in $src_dir"
-    (git -C "$src_dir" fetch --depth 1 origin HEAD >/dev/null 2>&1 &&
-      git -C "$src_dir" reset --hard FETCH_HEAD >/dev/null 2>&1) ||
-      fail "failed to update $src_dir. Check your network connection or remove $src_dir and retry."
+    echo "updating source in $src_dir${ref:+ (to $ref)}"
+    if [ -n "$ref" ]; then
+      (git -C "$src_dir" fetch --depth 1 origin "$ref" >/dev/null 2>&1 &&
+        git -C "$src_dir" reset --hard FETCH_HEAD >/dev/null 2>&1) ||
+        fail "failed to update $src_dir to ref $ref. Check the ref exists, or remove $src_dir and retry."
+    else
+      (git -C "$src_dir" fetch --depth 1 origin HEAD >/dev/null 2>&1 &&
+        git -C "$src_dir" reset --hard FETCH_HEAD >/dev/null 2>&1) ||
+        fail "failed to update $src_dir. Check your network connection or remove $src_dir and retry."
+    fi
   else
-    echo "cloning $repo into $src_dir"
+    echo "cloning $repo${ref:+ at $ref} into $src_dir"
     tmp_clone="$(mktemp -d "${TMPDIR:-/tmp}/rex-worktree-clone.XXXXXX")"
-    if ! git clone --depth 1 "https://github.com/$repo.git" "$tmp_clone/repo" >/dev/null; then
+    if [ -n "$ref" ]; then
+      clone_ok=1
+      git clone --depth 1 --branch "$ref" "https://github.com/$repo.git" "$tmp_clone/repo" >/dev/null || clone_ok=0
+    else
+      clone_ok=1
+      git clone --depth 1 "https://github.com/$repo.git" "$tmp_clone/repo" >/dev/null || clone_ok=0
+    fi
+    if [ "$clone_ok" -ne 1 ]; then
       rm -rf "$tmp_clone"
-      fail "failed to clone https://github.com/$repo. Check your network connection."
+      fail "failed to clone https://github.com/$repo${ref:+ at $ref}. Check your network connection."
     fi
     rm -rf "$src_dir"
     mkdir -p "$(dirname "$src_dir")"

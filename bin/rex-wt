@@ -30,7 +30,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-VERSION = "0.1.8"
+VERSION = "0.1.9"
 DEFAULT_REPO = "x-thooh/rex-worktree"
 
 ADJECTIVES = [
@@ -105,14 +105,58 @@ def shorten_home(path: str) -> str:
     return path
 
 
-def is_independent_worktree(wt_root: str, main_repo: str) -> bool:
-    """True iff wt_root is a separate linked git worktree and NEVER the main repo or / or ~."""
+def worktree_identity(wt_root: str) -> Tuple[str, str]:
+    """Return (git_dir, git_common_dir) of a checkout, or ("", "") when it is not one."""
+    rc, out, _ = git(wt_root, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir")
+    if rc != 0 or not out:
+        return "", ""
+    lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+    if len(lines) < 2:
+        return "", ""
+    return os.path.realpath(lines[0]), os.path.realpath(lines[1])
+
+
+def worktree_guard(wt_root: str, main_repo: str) -> Optional[str]:
+    """None when wt_root is an independent linked worktree, else the reason it is not.
+
+    WHY: a linked worktree is the only checkout whose `--git-dir` differs from its
+    `--git-common-dir`. The main repo and every submodule have git-dir == git-common-dir
+    (submodule: `<super>/.git/modules/<name>`), and a submodule's `.git` is a *file* just
+    like a linked worktree's — so testing `os.path.isfile(wt/.git)` classified submodules
+    as removable and `remove --force` unlinked submodule contents while orphaning the
+    superproject's `.git/modules` metadata.
+    """
     home = os.path.realpath(os.path.expanduser("~"))
     real_wt = os.path.realpath(wt_root)
     real_main = os.path.realpath(main_repo)
-    if not real_wt or real_wt in ("/", home) or real_wt == real_main:
-        return False
-    return os.path.isfile(os.path.join(real_wt, ".git"))
+    if not real_wt or real_wt in ("/", home):
+        return f"Refusing to remove {real_wt or wt_root}."
+    if real_wt == real_main:
+        return f"Refusing to remove main repository ({real_main})."
+    git_dir, common_dir = worktree_identity(real_wt)
+    if not git_dir or not common_dir:
+        return f"Not inside a Git worktree: {real_wt}"
+    if git_dir == common_dir:
+        if f"{os.sep}.git{os.sep}modules{os.sep}" in git_dir or f"{os.sep}.git{os.sep}submodules{os.sep}" in git_dir:
+            return (
+                f"Refusing to remove submodule ({real_wt}): its git metadata lives in the "
+                f"superproject ({git_dir})."
+            )
+        return f"Refusing to remove main repository ({real_main})."
+    # `git worktree add` always stores the linked worktree's admin dir under the common dir.
+    if not git_dir.startswith(common_dir + os.sep):
+        return f"Refusing to remove {real_wt}: its git metadata ({git_dir}) is not a linked worktree of {common_dir}."
+    # WHY: --repo may point at repo A while the path belongs to repo B's worktree; deleting it
+    # would prune B's metadata through A. Require the worktree to hang off *this* main repo.
+    _main_git_dir, main_common = worktree_identity(real_main)
+    if main_common and common_dir != main_common:
+        return f"Refusing to remove {real_wt}: it belongs to a different repository ({common_dir})."
+    return None
+
+
+def is_independent_worktree(wt_root: str, main_repo: str) -> bool:
+    """True iff wt_root is a separate linked git worktree and NEVER the main repo, a submodule, / or ~."""
+    return worktree_guard(wt_root, main_repo) is None
 
 
 def worktree_git_stats(wt_path: str) -> Tuple[str, int, int]:
@@ -665,8 +709,9 @@ def fast_remove_worktree(
     """
     real_wt = os.path.realpath(wt_root)
     real_main = os.path.realpath(main_repo)
-    if not is_independent_worktree(real_wt, real_main):
-        raise RuntimeError(f"Refusing to remove non-worktree path: {real_wt}")
+    guard_reason = worktree_guard(real_wt, real_main)
+    if guard_reason:
+        raise RuntimeError(guard_reason)
 
     stopped: List[Dict[str, Any]] = []
     if stop_procs:
@@ -863,14 +908,15 @@ def cmd_inspect(args: argparse.Namespace) -> None:
         die(out["error"])
 
     wt_root = os.path.realpath(wt_root)
-    if not is_independent_worktree(wt_root, main_repo):
+    guard_reason = worktree_guard(wt_root, main_repo)
+    if guard_reason:
         out = {
             "ok": False,
-            "is_main": True,
+            "is_main": wt_root == os.path.realpath(main_repo),
             "repo_name": repo_name,
             "main_repo": main_repo,
             "wt_root": wt_root,
-            "error": f"Refusing to remove main repository ({main_repo}).",
+            "error": guard_reason,
         }
         if args.json:
             print(json.dumps(out, ensure_ascii=False))
@@ -946,6 +992,17 @@ def cmd_new(args: argparse.Namespace) -> None:
     backend, wt_bin = resolve_backend(getattr(args, "backend", None))
     os.makedirs(wt_parent, exist_ok=True)
     rc_ref, _, _ = git(main_repo, "show-ref", "--verify", "--quiet", f"refs/heads/{branch}")
+    # WHY: when the branch already exists the worktree checks that branch out as-is; the
+    # requested base is NOT used. Reporting the requested base there used to make JSON claim
+    # `base_ref: main` while the checkout sat on an older commit of the existing branch.
+    effective_base_ref = base_ref
+    if rc_ref == 0:
+        effective_base_ref = branch
+        if base_ref != branch:
+            sys.stderr.write(
+                f"warning: branch {branch} already exists; checked it out as-is "
+                f"(requested base {base_ref} ignored)\n"
+            )
     if backend == "wt":
         # WHY: delegate to worktrunk so its config, hooks and layout stay authoritative;
         # --path keeps rex-worktree's own worktree_root/<repo>/<slug> placement.
@@ -999,7 +1056,8 @@ def cmd_new(args: argparse.Namespace) -> None:
         "wt_path": wt_path,
         "short_path": shorten_home(wt_path),
         "branch": branch,
-        "base_ref": base_ref,
+        "base_ref": effective_base_ref,
+        "base_ref_requested": base_ref,
         "slug": slug,
         "backend": backend,
         "copied": copied,
@@ -1013,7 +1071,7 @@ def cmd_new(args: argparse.Namespace) -> None:
     else:
         print(f"Created worktree: {shorten_home(wt_path)}")
         print(f"  Session / Tab: {session_label} / {window_label}")
-        print(f"  Branch:        {branch} (from {base_ref})")
+        print(f"  Branch:        {branch} (from {effective_base_ref})")
         if copied:
             print(f"  Copied files:  {', '.join(copied)}")
 
@@ -1029,8 +1087,9 @@ def cmd_remove(args: argparse.Namespace) -> None:
     if rc != 0 or not wt_root:
         die(f"Not inside a Git worktree: {src_dir}")
     wt_root = os.path.realpath(wt_root)
-    if not is_independent_worktree(wt_root, main_repo):
-        die(f"Refusing to remove main repository ({main_repo}).")
+    guard_reason = worktree_guard(wt_root, main_repo)
+    if guard_reason:
+        die(guard_reason)
 
     branch, dirty, unpushed = worktree_git_stats(wt_root)
     if not args.force:
@@ -1215,12 +1274,20 @@ def cmd_update(args: argparse.Namespace) -> None:
             print(f"rex-wt {VERSION} is ahead of remote ({latest}).")
         return
 
-    if not args.force and latest and not (parse_version_tuple(VERSION) < parse_version_tuple(latest)):
-        if parse_version_tuple(VERSION) == parse_version_tuple(latest):
-            print(f"rex-wt is already up to date ({VERSION}). Pass --force to reinstall.")
-        else:
-            print(f"rex-wt {VERSION} is newer than remote ({latest}). Pass --force to reinstall.")
-        return
+    if not args.force:
+        # WHY: never fall through to `main` on a failed version lookup — that silently
+        # overwrote (and could downgrade) a local build whenever GitHub was unreachable.
+        if not latest:
+            die(
+                f"could not determine the latest version from GitHub ({repo}); refusing to install "
+                f"{repo}@main over the local build. Pass --force to install main HEAD."
+            )
+        if not (parse_version_tuple(VERSION) < parse_version_tuple(latest)):
+            if parse_version_tuple(VERSION) == parse_version_tuple(latest):
+                print(f"rex-wt is already up to date ({VERSION}). Pass --force to reinstall.")
+            else:
+                print(f"rex-wt {VERSION} is newer than remote ({latest}). Pass --force to reinstall.")
+            return
 
     curl = shutil.which("curl") or "/usr/bin/curl"
     if not os.path.isfile(curl):
@@ -1238,6 +1305,8 @@ def cmd_update(args: argparse.Namespace) -> None:
     os.close(fd)
     try:
         downloaded = False
+        tag_url = f"https://raw.githubusercontent.com/{repo}/v{latest}/install.sh" if latest else ""
+        chosen_url = ""
         for install_url in candidate_urls:
             dl = subprocess.run(
                 [curl, "-fsSL", "--connect-timeout", "5", "--max-time", "30", install_url, "-o", tmp_script],
@@ -1247,11 +1316,20 @@ def cmd_update(args: argparse.Namespace) -> None:
             )
             if dl.returncode == 0 and os.path.getsize(tmp_script):
                 downloaded = True
+                chosen_url = install_url
                 break
         if not downloaded:
             die(f"failed to download install.sh from https://github.com/{repo}. Check your network connection.")
         env = os.environ.copy()
         env["REX_WORKTREE_REPO"] = repo
+        # WHY: pin the installer to the tag the script came from; without REX_WORKTREE_REF
+        # install.sh always resets to origin HEAD, so "upgrade to vX" installed whatever
+        # main happened to contain. No tag (fork has none) -> main, and say so.
+        if tag_url and chosen_url == tag_url:
+            env["REX_WORKTREE_REF"] = f"v{latest}"
+            print(f"Installing tag v{latest} from {repo}...")
+        else:
+            print(f"Installing {repo}@main (no v{latest} tag found)..." if latest else f"Installing {repo}@main...")
         rc = subprocess.run(["/bin/sh", tmp_script], env=env).returncode
         if rc != 0:
             sys.exit(rc)
@@ -1364,7 +1442,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rm = sub.add_parser("remove", aliases=["rm"], help="Safely remove a linked worktree (never removes main repo)")
     p_rm.add_argument("path", nargs="?", default="", help="Worktree path (default: cwd)")
     p_rm.add_argument("--repo", default="", help="Fallback repo directory")
-    p_rm.add_argument("--fast", action="store_true", help="Atomic rename (<1ms) + detached background rm -rf")
+    p_rm.add_argument("--fast", action="store_true", help="Atomic rename (<1ms) + detached background rm -rf (git backend); with the wt backend the removal mode is wt's own (async unless it blocks)")
     p_rm.add_argument("-f", "--force", action="store_true", help="Force removal even with dirty/unpushed changes")
     p_rm.add_argument("--delete-branch", action="store_true", help="Also delete the worktree's local branch")
     p_rm.add_argument("--keep-processes", action="store_true", help="Do not stop background services/processes running inside this worktree")
