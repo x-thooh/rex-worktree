@@ -304,6 +304,17 @@ class TestGitFallback(GitRepoCase):
         self.assertTrue((self.repo / ".git").exists())
 
 
+class TestDefaultRepo(unittest.TestCase):
+    def test_cli_default_repo_points_at_fork(self):
+        mod = load_module()
+        self.assertEqual(mod.DEFAULT_REPO, "x-thooh/rex-worktree")
+
+    def test_installer_default_repo_points_at_fork(self):
+        text = (REPO_ROOT / "install.sh").read_text()
+        self.assertIn("REX_WORKTREE_REPO:-x-thooh/rex-worktree", text)
+        self.assertNotIn("wuyuxiangX/rex-worktree", text)
+
+
 class TestSharedCommands(GitRepoCase):
     def test_list_and_inspect_still_work(self):
         self.new("s1", "auto")

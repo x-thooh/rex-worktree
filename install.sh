@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-repo="${REX_WORKTREE_REPO:-wuyuxiangX/rex-worktree}"
+repo="${REX_WORKTREE_REPO:-x-thooh/rex-worktree}"
 src_dir="${REX_WORKTREE_SRC:-$HOME/.local/share/rex-worktree}"
 config_file="${REX_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/rex/init.lua}"
 config="$(dirname "$config_file")"

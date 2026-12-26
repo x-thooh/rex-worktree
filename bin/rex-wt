@@ -30,8 +30,8 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-VERSION = "0.1.7"
-DEFAULT_REPO = "wuyuxiangX/rex-worktree"
+VERSION = "0.1.8"
+DEFAULT_REPO = "x-thooh/rex-worktree"
 
 ADJECTIVES = [
     "amber", "astral", "brisk", "calm", "cedar", "clear", "coral", "crisp",
